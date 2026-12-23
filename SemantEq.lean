@@ -3,6 +3,7 @@ import SemantEq.Logic
 import SemantEq.Version
 import SemantEq.Compile
 import SemantEq.Statement
+import SemantEq.ClosureCheck
 import SemantEq.Context
 import SemantEq.Repackage
 import SemantEq.Audit

@@ -23,8 +23,7 @@ def acceptedHeads : List Name := [``Eq, ``Iff, ``HEq, ``Ne]
 an explicit ban: their types are universe-polymorphic (`… → C : Sort u`), so
 the exemption of non-Prop constants would grade them as data, and they leave
 no `False`-typed subterm behind (`@absurd a b h hn : b` reduces to `False`
-only under δ), so the `False`-typed-node scan cannot see them. The
-polarity-aware term walks reject them in positive position only. -/
+only under δ), so the `False`-typed-node scan cannot see them. -/
 def exFalsoConstants : NameSet := .ofList [
   ``False.elim, ``False.rec, ``False.casesOn, ``absurd, ``Not.elim
 ]
@@ -93,6 +92,26 @@ def isEliminatorConst (env : Environment) (c : Name) : MetaM Bool := do
 def isLocalConst (env : Environment) (c : Name) : Bool :=
   (env.getModuleIdxFor? c).isNone
 
+/-- Standard Lean axioms permitted in statements and proofs. -/
+def isStdAxiom (a : Name) : Bool :=
+  a == ``propext || a == ``Quot.sound || a == ``Classical.choice
+
+/-- Does constant `c` live under side namespace `ns`, accounting for Lean 4
+private-name mangling (`_private.<mod>.<ns>.<name>`)? -/
+def inSideNs (ns : Name) (c : Name) : Bool :=
+  ns.isPrefixOf c || ns.isPrefixOf (privateToUserName c)
+
+/-- Strip side namespace `ns` (and any `_private` prefix) from `c`. -/
+def stripSideNs (ns : Name) (c : Name) : Name :=
+  (privateToUserName c).replacePrefix ns .anonymous
+
+/-- Strict elaboration options locked across isolated and merged elaboration:
+`relaxedAutoImplicit = false` (matching `lakefile.toml`) and
+`Elab.async = false` so kernel declarations and axioms are immediately
+inspectable. -/
+def strictOptions (opts : Options := {}) : Options :=
+  (opts.setBool `relaxedAutoImplicit false).setBool `Elab.async false
+
 /-- Constant value with a kernel-environment fallback: private auxiliaries
 have `value? = none` in the elaboration environment (`#print axioms` resolves
 through the kernel environment the same way). `allowOpaque` also looks
@@ -101,13 +120,7 @@ def valueOf? (env : Environment) (c : Name) (allowOpaque := false) : Option Expr
   let info ← env.toKernelEnv.find? c <|> env.find? c
   info.value? (allowOpaque := allowOpaque)
 
-/-- Is the conclusion of this statement type bridge-grade? The plain head is
-tested first (`Ne` unfolds to `→ False` under a reducing telescope, which
-would strip `Ne`-stated lemmas of their grade): a conclusion headed by an
-accepted head (Eq, Iff, HEq, Ne) or by a variable. Then the reducing
-telescope: an accepted head, a class (abbrev-wrapped classes such as
-`NoetherianSpace := WellFoundedGT …` are found by `isClass?`), or a variable.
-A failing telescope grades `false`. -/
+/-- Is the conclusion of this statement type bridge-grade? -/
 def bridgeConclusion (env : Environment) (ty : Expr) : MetaM Bool := do
   let plain ← try
     forallTelescope ty fun _ concl =>
@@ -161,21 +174,13 @@ def isDefEqCheap (a b : Expr) : MetaM Bool := do
 /-! ## Heartbeat scoping -/
 
 /-- Run `x` under a heartbeat budget of `n` option units (1 unit = 1000 raw
-heartbeats). With `capToRemaining = false` the budget is set regardless of
-the ambient one: discovery probes use this (every probe must see the same
-allowance, so the pool is a function of the statement, not of the clock), as
-do the deep search's per-level budget and the relevance audit of an accepted
-close. With `capToRemaining = true` the ambient budget is never extended: the
-cap is the smaller of the request and what remains, so a search phase that
-blows up costs a bounded slice of its attempt, never all of it. -/
+heartbeats). -/
 def withHeartbeats {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
     [MonadReaderOf Core.Context m] [MonadWithReaderOf Core.Context m]
     (n : Nat) (capToRemaining : Bool) (x : m α) : m α := do
   let now ← IO.getNumHeartbeats
   let budget ← if capToRemaining then do
       let ctx ← readThe Core.Context
-      -- never extend the ambient budget, and never set 0: Lean reads
-      -- `maxHeartbeats := 0` as unlimited
       let remaining :=
         if ctx.maxHeartbeats == 0 then n * 1000
         else ctx.maxHeartbeats - (now - ctx.initHeartbeats)
@@ -184,27 +189,38 @@ def withHeartbeats {m : Type → Type} [Monad m] [MonadLiftT BaseIO m]
   withTheReader Core.Context
     (fun c => { c with initHeartbeats := now, maxHeartbeats := budget }) x
 
+/-- Three-way outcome for guarded decision procedures so runtime exceptions or
+heartbeat exhaustion are never conflated with `false`. -/
+inductive TriBool where
+  | proved
+  | notProved
+  | unknown (err : String := "")
+  deriving BEq, Inhabited
+
+/-- Run a boolean check, preserving runtime exceptions/timeouts as `.unknown`. -/
+def runTriBool {m : Type → Type} [Monad m] [MonadRuntimeException m] [MonadLiftT BaseIO m]
+    (x : m Bool) : m TriBool :=
+  tryCatchRuntimeEx
+    (do return if (← x) then .proved else .notProved)
+    (fun e => do return .unknown (← (e.toMessageData.toString : BaseIO String)))
+
+/-- Fail-closed helper for vacuity replays: runtime exceptions or heartbeat kills
+return `true` (treated as vacuous/rejected rather than silently accepted). -/
+def orTrue {m : Type → Type} [Monad m] [MonadRuntimeException m] (x : m Bool) : m Bool :=
+  tryCatchRuntimeEx x (fun _ => pure true)
+
 /-- Runtime exceptions (deterministic timeouts, recursion depth) become `false`. -/
 def orFalse {m : Type → Type} [Monad m] [MonadRuntimeException m] (x : m Bool) : m Bool :=
   tryCatchRuntimeEx x (fun _ => pure false)
 
 /-- Absolute heartbeat budget of one discovery probe, in option units (1 unit
-= 1000 raw heartbeats). `findRewrites` bounds itself relative to the ambient
-remaining budget, so probes run one after another inside a direction-wide
-budget would get a shrinking share, and which lemmas reach the pool would
-depend on probe order and on how much budget earlier work consumed. Every
-probe therefore gets the same absolute allowance, which makes the pool a
-function of the statement alone; the total stays bounded because the probe
-count is capped (`maxProbes` and `maxOut` for bridges, sixteen obligations
-for the gate). Do not cap this against the ambient remaining budget: that
-would bring the dependence on the clock back. -/
+= 1000 raw heartbeats). -/
 def probeBudget : Nat := 50000
 
 /-! ## Strings -/
 
 /-- Codepoint-safe truncation: `String.take` works on byte offsets and panics
-on a mid-UTF-8 boundary, and labels and pretty-printed goals are full of
-multi-byte characters such as `←`, `∀` and `↑`. -/
+on a mid-UTF-8 boundary. -/
 def takeChars (s : String) (n : Nat) : String :=
   if s.length ≤ n then s else String.ofList (s.toList.take n)
 

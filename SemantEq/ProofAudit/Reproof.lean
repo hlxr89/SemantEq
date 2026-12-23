@@ -16,11 +16,14 @@ namespace SemantEq
 namespace ProofAudit
 open Lean Elab Meta
 
-/-- Outcome of the differential reproof. An armed probe's success has two
-possible causes: the confiscated constructions enabled the antecedent-free
-close (middleman, convict), or the goal was provable bare, which is a
-property of the pair and not of the proof (never convicted, not reported). -/
-inductive ReproofOutcome | silent | middleman | bareProvable
+/-- Outcome of the differential reproof: `.error msg` records an unhandled
+exception or runtime failure so the caller fails closed rather than silently
+treating an errored reproof as clean. -/
+inductive ReproofOutcome
+  | silent
+  | middleman
+  | bareProvable
+  | error (msg : String)
 deriving BEq
 
 /-- Per-direction state of the reproof's extended collection: the outer
@@ -74,7 +77,8 @@ partial def confiscatedReproof (ctx : Ctx) (goalName : Name)
         leaves := ← IO.mkRef 0, outcome := ← IO.mkRef .silent }
       deep dr concl {} {} false false body
       return ← dr.outcome.get
-  catch _ => return .silent
+  catch e =>
+    return .error s!"confiscatedReproof exception: {← e.toMessageData.toString}"
 where
   /-- The probe searches the fixture's own environment, which contains the
   proven goal theorem and the sorried antecedent and assumed statements; a

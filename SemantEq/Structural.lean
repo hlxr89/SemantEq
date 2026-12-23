@@ -142,10 +142,12 @@ Returns the remaining goals. -/
 def structuralSolve (lemmaNames : List Name) (goals : List MVarId)
     (maxDepth : Nat := 16) (transparency? : Option TransparencyMode := none)
     (constructor : Bool := true) : MetaM (List MVarId) := do
+  let env ← getEnv
+  let present := lemmaNames.filter env.contains
   let cfg : SolveByElim.SolveByElimConfig :=
     { maxDepth, exfalso := false, symm := true, commitIndependentGoals := true,
       transparency := transparency?.getD (← getTransparency), constructor }
-  let adds : List Term := lemmaNames.map fun n => mkIdent n
+  let adds : List Term := present.map fun n => mkIdent n
   let ⟨lemmas, ctx⟩ ← SolveByElim.mkAssumptionSet false false adds [] #[]
   SolveByElim.solveByElim cfg lemmas ctx goals
 
@@ -261,45 +263,44 @@ def substEqHyps (g : MVarId) : MetaM MVarId := do
   return g
 mutual
 
+/-- Solve one already-saturated goal: `And`-split recursively without re-adding
+duplicate `h_plumb`/`h_fwd` hypotheses, then `solveByElim`, then
+`applyHypRecurseCore`. -/
+partial def structuralGoalCore (lemmas : List Name) (gg : MVarId) (depth : Nat := 1)
+    : MetaM Bool := do
+  let isAnd ← try
+      pure ((← whnfR (← gg.getType)).getAppFn.constName?.getD .anonymous == ``And)
+    catch _ => pure false
+  if isAnd then
+    if ← andSplitThenRecurse lemmas gg depth then return true
+  let closed ← try
+    pure (← structuralSolve lemmas [gg] (constructor := !isAnd)).isEmpty
+  catch _ => pure false
+  if closed then return true
+  if depth > 0 then
+    if ← applyHypRecurseCore lemmas gg depth then return true
+  return false
+
 /-- The shared tail of every structural closer, over an explicit lemma list:
 substitute variable equations, enrich the context with replumbing variants,
 forward-instantiate quantified hypotheses against the locals, saturate
-(destructure ∧/∃/↔/∨ hypotheses), then `solveByElim` over the lemmas +
-hypotheses per goal. Goals that survive get the apply-hypothesis-and-recurse
-round (`applyHypRecurseCore`). Returns the remaining goals. -/
+(destructure ∧/∃/↔/∨ hypotheses), then close each goal via `structuralGoalCore`.
+Returns the remaining goals. -/
 partial def structuralCore (lemmas : List Name) (g : MVarId) (depth : Nat := 1)
     : MetaM (List MVarId) := do
   let g ← substEqHyps g
-  -- variants and forward instantiations are asserted into the context and so
-  -- persist into the recursive rounds
   let g ← assertVariants g
   let g ← forwardInstantiate g
   let goals ← saturateHyps g (fuel := 24)
-  -- per goal: `solveByElim` throws on failure (it never returns partial
-  -- leftovers), and one hard sibling must not doom the rest
   let mut out := []
   for gg in goals do
-    -- and-split first, so the deep solvers only ever run on atoms; it rolls
-    -- back wholesale on failure, leaving the goal untouched for the path below
-    let isAnd ← try
-        pure ((← whnfR (← gg.getType)).getAppFn.constName?.getD .anonymous == ``And)
-      catch _ => pure false
-    if isAnd then
-      if ← andSplitThenRecurse lemmas gg depth then continue
-    let closed ← try
-      pure (← structuralSolve lemmas [gg]).isEmpty
-    catch _ => pure false
-    if closed then continue
-    if depth > 0 then
-      if ← applyHypRecurseCore lemmas gg depth then continue
+    if ← structuralGoalCore lemmas gg depth then continue
     out := out ++ [gg]
   return out
 
-/-- And-only split, passing the same `depth` to the recursive `structuralCore`:
-`And.intro` strictly decreases the goal, so nesting terminates on the
-conjunction's own structure and must not consume the apply-hypothesis
-recursion budget (at `depth := 1` a five-fold conclusion would otherwise
-split once and hand the rest to blind search). All-or-nothing rollback. -/
+/-- And-only split, passing the same `depth` to `structuralGoalCore`:
+`And.intro` strictly decreases the goal without adding hypotheses, so it must
+not re-run `assertVariants`/`forwardInstantiate`. All-or-nothing rollback. -/
 partial def andSplitThenRecurse (lemmas : List Name) (g : MVarId) (depth : Nat)
     : MetaM Bool := do
   unless (← whnfR (← g.getType)).getAppFn.constName?.getD .anonymous == ``And do
@@ -313,15 +314,16 @@ partial def andSplitThenRecurse (lemmas : List Name) (g : MVarId) (depth : Nat)
     let mut all := true
     let mut idx := 0
     for sub in subs do
-      let (_, sub') ← sub.intros
+      let (newFVars, sub') ← sub.intros
       idx := idx + 1
-      let left ← structuralCore lemmas sub' depth
+      let closedSub ←
+        if newFVars.isEmpty then
+          structuralGoalCore lemmas sub' depth
+        else
+          pure (← structuralCore lemmas sub' depth).isEmpty
       if trace then
-        IO.eprintln s!"[and-split]   subgoal {idx}: {if left.isEmpty then "closed" else "OPEN"}"
-        if !left.isEmpty then
-          for lg in left.take 1 do
-            IO.eprintln s!"[and-split]     residual: {← Meta.ppExpr (← instantiateMVars (← lg.getType))}"
-      unless left.isEmpty do
+        IO.eprintln s!"[and-split]   subgoal {idx}: {if closedSub then "closed" else "OPEN"}"
+      unless closedSub do
         all := false
         break
     pure all
@@ -332,10 +334,7 @@ partial def andSplitThenRecurse (lemmas : List Name) (g : MVarId) (depth : Nat)
 
 /-- Apply a quantified Prop hypothesis (the asserted antecedent first, since the
 context is scanned most recent first) to the goal and recursively finish each
-side goal. This is the `refine ante (fun … => ?_) h` shape: the antecedent's
-∀-hypothesis argument is itself a replumbing problem (reshuffle the
-corresponding local hypothesis under its binders), unreachable by
-`solveByElim` alone. -/
+side goal. -/
 partial def applyHypRecurseCore (lemmas : List Name) (g : MVarId) (depth : Nat)
     : MetaM Bool := do
   let hyps := (← g.getNondepPropHyps).reverse
@@ -345,8 +344,13 @@ partial def applyHypRecurseCore (lemmas : List Name) (g : MVarId) (depth : Nat)
       let subs ← g.apply (mkFVar fv)
       let mut all := true
       for sub in subs do
-        let (_, sub') ← sub.intros
-        unless (← structuralCore lemmas sub' (depth - 1)).isEmpty do
+        let (newFVars, sub') ← sub.intros
+        let closedSub ←
+          if newFVars.isEmpty then
+            structuralGoalCore lemmas sub' (depth - 1)
+          else
+            pure (← structuralCore lemmas sub' (depth - 1)).isEmpty
+        unless closedSub do
           all := false
           break
       pure all

@@ -42,10 +42,20 @@ structure Config where
   deepLevelBudget : Nat := 1000000
   /-- heartbeat cap of the search/closer phase (option units) -/
   searchHeartbeats : Nat := 100000
-  /-- wall-clock limit per pair in seconds for the evaluator; 0 = none -/
-  timeoutSecs : Nat := 20
-  /-- distinct base environments allowed per process (each costs gigabytes) -/
-  maxEnvs : Nat := 4
+  /-- wall-clock limit per pair in seconds for the evaluator; 0 = none (deterministic heartbeats) -/
+  timeoutSecs : Nat := 0
+  /-- distinct base environments allowed per process; 0 = unlimited -/
+  maxEnvs : Nat := 0
+  /-- maximum pending obligations in essential-use gate before failing closed -/
+  maxGateObligations : Nat := 128
+  /-- optional explicit declaration name for the reference side -/
+  refDecl : Option String := none
+  /-- optional explicit declaration name for the candidate side -/
+  candDecl : Option String := none
+  /-- optional explicit antecedent theorem name for `--proof` mode -/
+  proofAnte : Option String := none
+  /-- optional explicit goal theorem name for `--proof` mode -/
+  proofGoal : Option String := none
   -- output and modes
   /-- print JSON records instead of the readable summary -/
   raw : Bool := false
@@ -134,8 +144,13 @@ def Config.fromEnv : IO Config := do
     armBudget := ← envNat "ARM_BUDGET" 80
     deepLevelBudget := ← envNat "DEEP_LEVEL_BUDGET" 1000000
     searchHeartbeats := ← envNat "HEARTBEATS" 100000
-    timeoutSecs := ← envNat "TIMEOUT" 20
-    maxEnvs := max (← envNat "MAX_ENVS" 4) 1
+    timeoutSecs := ← envNat "TIMEOUT" 0
+    maxEnvs := ← envNat "MAX_ENVS" 0
+    maxGateObligations := max (← envNat "MAX_GATE_OBLS" 128) 1
+    refDecl := ← envVar "REF_DECL"
+    candDecl := ← envVar "CAND_DECL"
+    proofAnte := ← envVar "PROOF_ANTE"
+    proofGoal := ← envVar "PROOF_GOAL"
     strict := ← envSwitch "STRICT"
     trace := ← envSwitch "TRACE"
     auditTrace := ← envSwitch "AUDIT_TRACE"
