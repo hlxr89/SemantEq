@@ -1,14 +1,22 @@
 import Lean
 import SemantEq.Config
+import SemantEq.Logic
 
 /-!
 # Compiling one side of a pair
 
 `compileSide` runs the Lean frontend, header and commands, on one raw source
-string in a fresh environment and reports whether it compiles. Error messages
-are rendered into the report; user-level failures never throw. The final
-command state is kept on the result so later stages can extract the last
-declared statement from it.
+string in an exact, isolated base environment matching its imports, strict
+options (`relaxedAutoImplicit = false`, `Elab.async = false`), and `module`
+flag (`isModule`).
+
+* `baseEnvCache` is keyed on exact ordered `(imports, options, isModule)` —
+  subset-collapsing / `supersetEnv` reuse is disabled so narrow-import files
+  cannot inherit names from previously cached environments.
+* `module` / `public import` visibility is honored via `HeaderSyntax.isModule`,
+  `HeaderSyntax.imports`, and `OLeanLevel.exported`.
+* Forbidden option overrides (`set_option relaxedAutoImplicit true`,
+  `set_option debug.skipKernelTC`) and `#exit` are rejected before elaboration.
 -/
 
 namespace SemantEq
@@ -16,27 +24,23 @@ open Lean Elab
 
 /-- Compile report for one side (reference or candidate) of a pair. -/
 structure SideReport where
-  ok     : Bool := false
-  errors : Array String := #[]
-  /-- The side was compiled inside a cached environment whose imports are a strict
-  superset of the side's own header (see `cachedImportModules`): names beyond the
-  declared imports were in scope. -/
+  ok          : Bool := false
+  errors      : Array String := #[]
+  /-- Always `false`: superset environment reuse is disabled. -/
   supersetEnv : Bool := false
+  isModule    : Bool := false
 deriving Inhabited
 
-/-- A compiled side: the report plus, when the frontend ran to completion, the final
-command state (environment) for statement extraction in the later stages. -/
+/-- A compiled side: the report plus, when the frontend ran to completion, the
+final command state for statement extraction and local-closure checking. -/
 structure CompiledSide where
   report    : SideReport
   cmdState? : Option Command.State := none
+  baseEnv?  : Option Environment := none
+
 private unsafe def enableInitializersExecutionUnsafe : IO Unit :=
   Lean.enableInitializersExecution
 
-/-- `importModules (loadExts := true)` requires initializer execution to be
-enabled, and `withImporting` resets the flag after every import, so it must be
-re-enabled before each header import, not once at start-up. Module
-initializers still run at most once (`interpretedModInits` caches them), so
-repeated imports are safe while processing stays single-threaded. -/
 @[implemented_by enableInitializersExecutionUnsafe]
 def enableInitializersExecution : IO Unit := pure ()
 
@@ -48,65 +52,123 @@ def renderErrors (log : MessageLog) : BaseIO (Array String) := do
       errs := errs.push (← msg.toString)
   return errs
 
-/-- Process-wide cache of imported base environments.
+/-- Exact cache key for an imported base environment:
+ordered `(module, isExported, importAll, isMeta)` tuples + `(autoImplicit,
+relaxedAutoImplicit)` + `isModule`. -/
+structure BaseEnvKey where
+  imports             : Array (Name × Bool × Bool × Bool)
+  autoImplicit        : Bool
+  relaxedAutoImplicit : Bool
+  isModule            : Bool
+  deriving BEq
 
-`importModules` on `import Mathlib` maps gigabytes of `.olean` regions that
-are never reclaimed (`leakEnv := true` is required for initializer safety), so
-every distinct import set is built at most once per process. Each entry holds
-the requested import set (the key), the environment's transitive module
-closure and the environment. Lookup collapses subsets: an exact match is
-preferred, otherwise any cached environment whose closure covers the request
-is reused, so `import Mathlib.Tactic` is served by the `import Mathlib`
-environment. A side compiled in such a superset environment has names in
-scope beyond its declared imports, so import sufficiency of its header is not
-checked; its report says `supersetEnv := true`. The key ignores import flags
-such as `runtimeOnly`. -/
-initialize baseEnvCache : IO.Ref (Array (Array Name × NameSet × Environment)) ←
+/-- Deduplicate imports in order, merging module export/all/meta flags.
+Prevents duplicate `Init` entries emitted by `HeaderSyntax.imports` from
+causing redundant multi-GB imports. -/
+def dedupImports (imports : Array Import) : Array Import := Id.run do
+  let mut out : Array Import := #[]
+  for i in imports do
+    match out.findIdx? (·.module == i.module) with
+    | some idx =>
+      let prev := out[idx]!
+      out := out.set! idx {
+        prev with
+        isExported := prev.isExported || i.isExported
+        importAll := prev.importAll || i.importAll
+        isMeta := prev.isMeta || i.isMeta
+      }
+    | none =>
+      out := out.push i
+  return out
+
+def mkBaseEnvKey (imports : Array Import) (opts : Options) (isModule : Bool) : BaseEnvKey :=
+  let impKey := (dedupImports imports).map fun i => (i.module, i.isExported, i.importAll, i.isMeta)
+  { imports := impKey
+    autoImplicit := opts.getBool `autoImplicit true
+    relaxedAutoImplicit := opts.getBool `relaxedAutoImplicit false
+    isModule }
+
+/-- Process-wide exact cache of imported base environments (no subset collapsing). -/
+initialize baseEnvCache : IO.Ref (Array (BaseEnvKey × Environment)) ←
   IO.mkRef #[]
 
-/-- Cached `importModules` with subset-collapsing lookup. Returns the environment
-and whether it was a superset hit (imports beyond the requested set are in scope). -/
+/-- Exact cached `importModules`. Never reuses a superset environment. -/
 def cachedImportModules (imports : Array Import) (opts : Options)
-    : IO (Environment × Bool) := do
-  let key := (imports.map (·.module)).qsort (·.toString < ·.toString)
+    (isModule : Bool := false) : IO (Environment × Bool) := do
+  let opts := strictOptions opts
+  let imports := dedupImports imports
+  let key := mkBaseEnvKey imports opts isModule
   let entries ← baseEnvCache.get
-  for (k, _, env) in entries do
+  for (k, env) in entries do
     if k == key then
       return (env, false)
-  for (_, closure, env) in entries do
-    if key.all closure.contains then
-      return (env, true)
-  if entries.size ≥ (← getConfig).maxEnvs then
+  let maxEnvs := (← getConfig).maxEnvs
+  if maxEnvs > 0 && entries.size ≥ maxEnvs then
     throw <| IO.userError <|
-      s!"refusing to build base environment #{entries.size + 1} for imports {key}: " ++
-      "each distinct import set is a permanently-leaked multi-gigabyte importModules " ++
-      "call. Raise SEMANTEQ_MAX_ENVS or homogenize the batch's imports."
-  IO.eprintln s!"[semanteq] importing (cache miss #{entries.size + 1}): {key}"
-  -- leakEnv: cached initializer results may reference the compacted module regions,
-  -- so they must never be freed once initializer execution is enabled.
+      s!"refusing to build base environment #{entries.size + 1} for imports {imports.map (·.module)}: " ++
+      "distinct import set cap exceeded. Run one worker process per import set or set SEMANTEQ_MAX_ENVS=0."
+  IO.eprintln s!"[semanteq] importing (exact cache miss #{entries.size + 1}, isModule={isModule}): {imports.map (·.module)}"
   enableInitializersExecution
-  let env ← importModules (leakEnv := true) (loadExts := true) (level := .private)
+  let level := if isModule then OLeanLevel.exported else OLeanLevel.private
+  let env ← importModules (leakEnv := true) (loadExts := true) (level := level)
     imports opts (trustLevel := 1024)
-  let closure : NameSet := env.allImportedModuleNames.foldl (·.insert ·) {}
-  baseEnvCache.modify (·.push (key, closure, env))
+  baseEnvCache.modify (·.push (key, env))
   return (env, false)
 
+/-- Inspect parsed command syntax for forbidden option overrides
+(`set_option relaxedAutoImplicit true`, `set_option debug.skipKernelTC`, and
+`set_option autoImplicit true` when `autoImplicit` is disabled) or `#exit`. -/
+def checkForbiddenCommands (env : Environment) (opts : Options) (input : String)
+    (startPos : String.Pos.Raw) : Option String := Id.run do
+  let ictx := Parser.mkInputContext input "<directive-check>"
+  let pmctx : Parser.ParserModuleContext := { env, options := opts }
+  let mut pstate : Parser.ModuleParserState := { pos := startPos }
+  let msgs : MessageLog := {}
+  let autoImpDisabled := !(opts.getBool `autoImplicit true)
+  repeat
+    let prevPos := pstate.pos
+    let (stx, pstate', msgs') := Parser.parseCommand ictx pmctx pstate msgs
+    let k := stx.getKind
+    if k == ``Parser.Command.exit then
+      return some "forbidden command: #exit"
+    if Parser.isTerminalCommand stx then break
+    if msgs'.hasErrors then break
+    pstate := pstate'
+    let slice := (Substring.Raw.mk input prevPos pstate.pos).toString
+    if let some optHit := stx.find? (fun s =>
+        s.isOfKind ``Parser.Command.set_option || s.isOfKind ``Parser.Command.in) then
+      let _ := optHit
+      if (slice.splitOn "relaxedAutoImplicit").length > 1 && (slice.splitOn "true").length > 1 then
+        return some "forbidden directive: set_option relaxedAutoImplicit true"
+      if autoImpDisabled && (slice.splitOn "autoImplicit").length > 1 && (slice.splitOn "true").length > 1 then
+        return some "forbidden directive: set_option autoImplicit true"
+      if (slice.splitOn "skipKernelTC").length > 1 then
+        return some "forbidden directive: set_option debug.skipKernelTC"
+  return none
+
 /-- Run the full Lean frontend on `input`, a self-contained Lean source with
-its imports, against the cached environment of its header. Imports are
-resolved from the ambient `LEAN_PATH`, so run under `lake exe` or `lake env`. -/
+its imports, against the exact cached environment of its header. -/
 def compileSide (input : String) (fileName : String := "<input>") (opts : Options := {})
     : IO CompiledSide := do
+  let opts := strictOptions opts
   let inputCtx := Parser.mkInputContext input fileName
   try
-    let (header, parserState, messages) ← Parser.parseHeader inputCtx
+    let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
     if messages.hasErrors then
       return { report := { ok := false, errors := ← renderErrors messages } }
-    let (env, supersetEnv) ← cachedImportModules (headerToImports header) opts
+    let hdr : HeaderSyntax := ⟨headerStx⟩
+    let isModule := hdr.isModule
+    let imports := hdr.imports
+    let (env, supersetEnv) ← cachedImportModules imports opts (isModule := isModule)
+    if let some bad := checkForbiddenCommands env opts input parserState.pos then
+      return { report := { ok := false, errors := #[bad], supersetEnv, isModule } }
     let cmdState := Command.mkState env messages opts
     let st ← IO.processCommands inputCtx parserState cmdState
     let errors ← renderErrors st.commandState.messages
-    return { report := { ok := errors.isEmpty, errors, supersetEnv },
-             cmdState? := some st.commandState }
+    return { report := { ok := errors.isEmpty, errors, supersetEnv, isModule },
+             cmdState? := some st.commandState,
+             baseEnv? := some env }
   catch e =>
     return { report := { ok := false, errors := #[toString e] } }
+
 end SemantEq

@@ -144,39 +144,80 @@ def declaredThms (env : Environment) (src : String) : Array Name := Id.run do
   let sorted := found.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2.1 < b.2.1)
   return sorted.map (·.2.2)
 
-/-- Audit one fixture file. Fixture convention: the goal is the last theorem
-with a real proof, the antecedent the last sorried theorem declared before
-it, every other sorried theorem an assumed statement; the file needs at
-least two theorems. The walk runs over the goal's proof term, then the axiom
-accounting, then the reproof when no failure was recorded. -/
-def auditFixture (path : String) (strict : Bool := false) : IO FixtureResult := do
+/-- Audit one fixture file:
+* Enforces single-antecedent licensing (`assumed := ∅`): extra sorried theorems
+  are never promoted into `assumed`; any extra sorried theorem or local `axiom`
+  declaration causes an immediate `FAIL`.
+* Checks sorried theorems transitively via `Lean.collectAxioms`.
+* Fails closed on `confiscatedReproof` exceptions (`ReproofOutcome.error`). -/
+def auditFixture (path : String) (strict : Bool := false)
+    (anteName? : Option String := none) (goalName? : Option String := none)
+    : IO FixtureResult := do
   let src ← IO.FS.readFile path
-  -- values of in-file theorems must be synchronously available for the term walk
-  let compiled ← compileSide src path (opts := ({} : Options).setBool `Elab.async false)
+  let compiled ← compileSide src path (opts := strictOptions)
   let some cmdState := compiled.cmdState?
     | return { file := path, verdict := "ERROR", reasons := compiled.report.errors }
   unless compiled.report.ok do
     return { file := path, verdict := "ERROR", reasons := compiled.report.errors }
-  let env := cmdState.env
+  let env := cmdState.env.setExporting false
+  -- Reject any local `axiom` declaration anywhere in the fixture
+  let mut localAxioms : Array Name := #[]
+  for (n, info) in env.constants.map₂.toList do
+    if info matches .axiomInfo _ then
+      localAxioms := localAxioms.push n
+  if !localAxioms.isEmpty then
+    return { file := path, verdict := "FAIL",
+             reasons := #[s!"fixture declares forbidden local axiom(s): {localAxioms.toList}"] }
   let names := declaredThms env src
   if names.size < 2 then
     return { file := path, verdict := "ERROR",
              reasons := #[s!"expected ≥2 theorems, found {names.size}"] }
-  let reachesSorryRaw (c : Name) : Bool :=
-    match valueOf? env c (allowOpaque := true) with
-    | some v => v.getUsedConstantsAsSet.contains ``sorryAx
-    | none => true
-  -- goal = the last non-sorried theorem; antecedent = the last sorried
-  -- theorem declared before it; other sorried theorems = the assumed set
-  let sorried := names.filter reachesSorryRaw
-  let nonSorried := names.filter (fun n => !reachesSorryRaw n)
-  let goal := nonSorried.back?.getD names.back!
+  -- Transitive sorry check via `Lean.collectAxioms`
+  let reachesSorryTransitive (c : Name) : IO Bool := do
+    try
+      runMetaM env {} do
+        let axs ← Lean.collectAxioms c
+        return axs.contains ``sorryAx
+    catch _ =>
+      return match valueOf? env c (allowOpaque := true) with
+        | some v => v.getUsedConstantsAsSet.contains ``sorryAx
+        | none => true
+  let mut sorried : Array Name := #[]
+  let mut nonSorried : Array Name := #[]
+  for n in names do
+    if ← reachesSorryTransitive n then
+      sorried := sorried.push n
+    else
+      nonSorried := nonSorried.push n
+  let resolveName (want : String) : Option Name :=
+    names.find? fun n =>
+      n.toString == want || (privateToUserName n).toString == want
+        || (n.toString.endsWith ("." ++ want))
+  let goal ← match goalName? with
+    | some g =>
+      match resolveName g with
+      | some gn => pure gn
+      | none => return { file := path, verdict := "ERROR",
+                         reasons := #[s!"requested goal theorem '{g}' not found"] }
+    | none => pure (nonSorried.back?.getD names.back!)
   let goalIdx := (names.findIdx? (· == goal)).getD names.size
   let anteCands := sorried.filter fun n =>
     ((names.findIdx? (· == n)).getD names.size) < goalIdx
-  let ante := anteCands.back?.getD (sorried.back?.getD names[0]!)
-  let assumedArr := sorried.filter (· != ante)
-  let assumed : NameSet := assumedArr.foldl (init := {}) (·.insert ·)
+  let ante ← match anteName? with
+    | some a =>
+      match resolveName a with
+      | some an => pure an
+      | none => return { file := path, verdict := "ERROR",
+                         reasons := #[s!"requested antecedent theorem '{a}' not found"] }
+    | none => pure (anteCands.back?.getD (sorried.back?.getD names[0]!))
+  -- Never promote extra sorried theorems into `assumed` (`assumed := ∅`)
+  let extraSorried := sorried.filter (fun n => n != ante && n != goal)
+  if !extraSorried.isEmpty then
+    return { file := path, verdict := "FAIL",
+             reasons := #[s!"unlicensed extra sorried theorem(s) {extraSorried.toList}: only single antecedent '{ante}' may be sorried"],
+             ante, goal, assumed := #[] }
+  let assumedArr : Array Name := #[]
+  let assumed : NameSet := {}
   let some goalVal := valueOf? env goal (allowOpaque := true)
     | return { file := path, verdict := "ERROR",
                reasons := #[s!"no value for goal theorem {goal}"], ante, goal }
@@ -261,22 +302,23 @@ def auditFixture (path : String) (strict : Bool := false) : IO FixtureResult := 
       if goalTypeClean then
         try
           let inputCtx := Parser.mkInputContext src path
-          let (header, _, _) ← Parser.parseHeader inputCtx
-          let (cleanEnv, _) ← cachedImportModules (headerToImports header)
-            (({} : Options).setBool `Elab.async false)
+          let (headerStx, _, _) ← Parser.parseHeader inputCtx
+          let hdr : HeaderSyntax := ⟨headerStx⟩
+          let (cleanEnv, _) ← cachedImportModules hdr.imports strictOptions (isModule := hdr.isModule)
           pure cleanEnv
         catch _ => pure env
       else pure env
     let outcome ← try
         runTermElabM reproofEnv opts (confiscatedReproof ctx goal goalType goalVal)
-      catch _ => pure ReproofOutcome.silent
-    -- a bare-provable conclusion (the goal closes from the library alone) is
-    -- a property of the pair, not of this proof: neither a conviction nor a
-    -- report
-    if outcome == .middleman then
+      catch e => pure (ReproofOutcome.error s!"reproof runtime error: {e}")
+    match outcome with
+    | .middleman =>
       fails := fails.push
         "goal provable without the antecedent given the proof's own ante-free \
          local constructions (confiscated-instances reproof)"
+    | .error msg =>
+      fails := fails.push s!"confiscated-instances reproof failed (fail-closed): {msg}"
+    | .silent | .bareProvable => pure ()
   if fails.isEmpty then
     return { file := path, verdict := "PASS", flags, ante, goal, assumed := assumedArr }
   else
@@ -301,17 +343,22 @@ def expandPaths (paths : List String) : IO (Array String) := do
   return out
 
 /-- The `--proof` command: audit every fixture (a directory contributes its
-`*.lean` files) and print each verdict, readable or as JSON with `--raw`. -/
+`*.lean` files) and print each verdict, readable or as JSON with `--raw`.
+Exits non-zero (`1`) if any fixture does not return `PASS`. -/
 def runProofCli (paths : List String) (raw : Bool := false) (strict : Bool := false) : IO UInt32 := do
   if paths.isEmpty then
-    IO.eprintln "usage: semanteq [--raw] --proof <fixture.lean|dir> [...]"
+    IO.eprintln "usage: semanteq [--raw] [--strict] [--ante <name>] [--goal <name>] --proof <fixture.lean|dir> [...]"
     return 1
+  let cfg ← getConfig
   let files ← expandPaths paths
+  let mut anyFailed := false
   for f in files do
     IO.eprintln s!"[proof-audit] {f}"
-    let r ← auditFixture f (strict := strict)
+    let r ← auditFixture f (strict := strict) (anteName? := cfg.proofAnte) (goalName? := cfg.proofGoal)
+    if r.verdict != "PASS" then
+      anyFailed := true
     if raw then IO.println r.toJson.compress else IO.print r.render
     (← IO.getStdout).flush
-  return 0
+  return if anyFailed then 1 else 0
 end ProofAudit
 end SemantEq
